@@ -9,9 +9,13 @@ export interface Provider {
   created_at: string;
 }
 
-export interface ModelInfo {
+export interface CachedModel {
   id: string;
+  provider_id: string;
+  model_id: string;
   name: string;
+  enabled: number; // 1 or 0
+  created_at: string;
 }
 
 export interface Conversation {
@@ -65,14 +69,60 @@ export async function addProvider(data: { name: string; base_url: string; api_ke
   return r.json();
 }
 
+export async function updateProvider(id: string, data: { name?: string; base_url?: string; api_key?: string }): Promise<Provider> {
+  const r = await fetch(`${API}/providers/${id}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+  if (!r.ok) throw new Error('Failed to update provider');
+  return r.json();
+}
+
 export async function removeProvider(id: string): Promise<void> {
   await fetch(`${API}/providers/${id}`, { method: 'DELETE' });
 }
 
-export async function fetchModels(providerId: string): Promise<ModelInfo[]> {
-  const r = await fetch(`${API}/providers/${providerId}/models`);
+// ─── Cached Models ───
+
+export async function getCachedModels(providerId: string, enabledOnly = false): Promise<CachedModel[]> {
+  const q = enabledOnly ? '?enabled=1' : '';
+  const r = await fetch(`${API}/providers/${providerId}/cached-models${q}`);
   if (!r.ok) return [];
   return r.json();
+}
+
+export async function syncModels(providerId: string): Promise<{ synced: number; models: CachedModel[] }> {
+  const r = await fetch(`${API}/providers/${providerId}/cached-models/sync`, { method: 'POST' });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({ error: 'Sync failed' }));
+    throw new Error(err.error || 'Sync failed');
+  }
+  return r.json();
+}
+
+export async function toggleModel(providerId: string, modelId: string, enabled: boolean): Promise<CachedModel> {
+  const r = await fetch(`${API}/providers/${providerId}/cached-models/${encodeURIComponent(modelId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!r.ok) throw new Error('Failed to toggle model');
+  return r.json();
+}
+
+export async function addCustomModel(providerId: string, modelId: string, name?: string): Promise<CachedModel> {
+  const r = await fetch(`${API}/providers/${providerId}/cached-models`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model_id: modelId, name: name || modelId }),
+  });
+  if (!r.ok) throw new Error('Failed to add model');
+  return r.json();
+}
+
+export async function deleteModel(providerId: string, modelId: string): Promise<void> {
+  await fetch(`${API}/providers/${providerId}/cached-models/${encodeURIComponent(modelId)}`, { method: 'DELETE' });
 }
 
 // ─── Conversations ───
@@ -180,4 +230,27 @@ export function sendMessage(
   })();
 
   return ctrl;
+}
+
+// ─── localStorage helpers ───
+
+const LS_PROVIDER = 'chatui_last_provider';
+const LS_MODEL = 'chatui_last_model';
+
+export function saveLastSelection(providerId: string, modelId: string) {
+  try {
+    localStorage.setItem(LS_PROVIDER, providerId);
+    localStorage.setItem(LS_MODEL, modelId);
+  } catch { /* ignore */ }
+}
+
+export function getLastSelection(): { providerId: string | null; modelId: string | null } {
+  try {
+    return {
+      providerId: localStorage.getItem(LS_PROVIDER),
+      modelId: localStorage.getItem(LS_MODEL),
+    };
+  } catch {
+    return { providerId: null, modelId: null };
+  }
 }

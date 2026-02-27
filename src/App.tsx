@@ -1,13 +1,15 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Routes, Route, Navigate, useParams, useNavigate } from 'react-router-dom';
+import { Routes, Route, Navigate, useParams, useNavigate, useLocation } from 'react-router-dom';
 import Sidebar from './components/Sidebar';
 import ChatView from './components/ChatView';
-import SettingsModal from './components/SettingsModal';
+import ProvidersPage from './components/ProvidersPage';
+import ModelsPage from './components/ModelsPage';
 import {
   fetchConversations,
   fetchProviders,
   newConversation,
   removeConversation,
+  getLastSelection,
   type Conversation,
   type Provider,
 } from './api';
@@ -29,7 +31,7 @@ function EmptyChat() {
   );
 }
 
-// ─── Chat Route (reads :id from URL) ───
+// ─── Chat Route ───
 function ChatRoute({ providers, onConversationUpdated }: { providers: Provider[]; onConversationUpdated: () => void }) {
   const { id } = useParams<{ id: string }>();
   if (!id) return <EmptyChat />;
@@ -40,8 +42,8 @@ function ChatRoute({ providers, onConversationUpdated }: { providers: Provider[]
 export default function App() {
   const [convs, setConvs] = useState<Conversation[]>([]);
   const [providers, setProviders] = useState<Provider[]>([]);
-  const [showSettings, setShowSettings] = useState(false);
   const navigate = useNavigate();
+  const location = useLocation();
 
   const refreshConvs = useCallback(async () => {
     try {
@@ -62,17 +64,27 @@ export default function App() {
     refreshProviders();
   }, [refreshConvs, refreshProviders]);
 
+  // Re-fetch providers when navigating back from /providers
+  useEffect(() => {
+    if (location.pathname.startsWith('/chat')) {
+      refreshProviders();
+    }
+  }, [location.pathname, refreshProviders]);
+
   const handleNewChat = useCallback(async () => {
     if (providers.length === 0) {
-      setShowSettings(true);
+      navigate('/providers');
       return;
     }
     try {
-      const conv = await newConversation({
-        provider_id: providers[0].id,
-        model: 'default',
-        title: 'New Chat',
-      });
+      // Use last selection from localStorage
+      const last = getLastSelection();
+      const pid = last.providerId && providers.find((p) => p.id === last.providerId)
+        ? last.providerId
+        : providers[0].id;
+      const model = last.modelId || 'default';
+
+      const conv = await newConversation({ provider_id: pid, model, title: 'New Chat' });
       await refreshConvs();
       navigate(`/chat/${conv.id}`);
     } catch (err) {
@@ -84,46 +96,46 @@ export default function App() {
     try {
       await removeConversation(id);
       await refreshConvs();
-      // If we're currently viewing the deleted conversation, go to /chat
-      if (window.location.pathname === `/chat/${id}`) {
+      if (location.pathname === `/chat/${id}`) {
         navigate('/chat');
       }
     } catch { /* ignore */ }
-  }, [refreshConvs, navigate]);
+  }, [refreshConvs, navigate, location.pathname]);
 
   const handleSelect = useCallback((id: string) => {
     navigate(`/chat/${id}`);
   }, [navigate]);
 
-  const handleSettingsClose = useCallback(() => {
-    setShowSettings(false);
-    refreshProviders();
-  }, [refreshProviders]);
+  // Get active conversation ID from URL
+  const chatMatch = location.pathname.match(/^\/chat\/(.+)$/);
+  const activeId = chatMatch ? chatMatch[1] : null;
 
-  // Get active conversation ID from current URL
-  const pathMatch = window.location.pathname.match(/^\/chat\/(.+)$/);
-  const activeId = pathMatch ? pathMatch[1] : null;
+  // Determine if we're on a non-chat page (providers, models)
+  const isFullPage = location.pathname.startsWith('/providers');
 
   return (
     <div style={{ display: 'flex', height: '100%', overflow: 'hidden', background: 'var(--color-dark-900)' }}>
-      <Sidebar
-        conversations={convs}
-        activeId={activeId}
-        onSelect={handleSelect}
-        onNewChat={handleNewChat}
-        onSettings={() => setShowSettings(true)}
-        onDelete={handleDelete}
-      />
+      {/* Sidebar — hidden on full-page routes */}
+      {!isFullPage && (
+        <Sidebar
+          conversations={convs}
+          activeId={activeId}
+          onSelect={handleSelect}
+          onNewChat={handleNewChat}
+          onProviders={() => navigate('/providers')}
+          onDelete={handleDelete}
+        />
+      )}
 
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
         <Routes>
           <Route path="/" element={<Navigate to="/chat" replace />} />
           <Route path="/chat" element={<EmptyChat />} />
           <Route path="/chat/:id" element={<ChatRoute providers={providers} onConversationUpdated={refreshConvs} />} />
+          <Route path="/providers" element={<ProvidersPage />} />
+          <Route path="/providers/:id/models" element={<ModelsPage />} />
         </Routes>
       </div>
-
-      {showSettings && <SettingsModal onClose={handleSettingsClose} />}
     </div>
   );
 }

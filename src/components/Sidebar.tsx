@@ -5,11 +5,11 @@ interface Props {
   activeId: string | null;
   onSelect: (id: string) => void;
   onNewChat: () => void;
-  onSettings: () => void;
+  onProviders: () => void;
   onDelete: (id: string) => void;
 }
 
-export default function Sidebar({ conversations, activeId, onSelect, onNewChat, onSettings, onDelete }: Props) {
+export default function Sidebar({ conversations, activeId, onSelect, onNewChat, onProviders, onDelete }: Props) {
   return (
     <div
       style={{
@@ -28,7 +28,7 @@ export default function Sidebar({ conversations, activeId, onSelect, onNewChat, 
         <h1 className="text-base font-semibold text-white tracking-tight">Chat UI</h1>
         <button
           type="button"
-          onClick={onSettings}
+          onClick={onProviders}
           className="p-2 rounded-lg hover:bg-[var(--color-surface-glass-hover)] text-[var(--color-dark-200)] hover:text-white transition-colors"
           title="Settings"
         >

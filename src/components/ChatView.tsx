@@ -1,14 +1,16 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import {
   fetchMessages,
-  fetchModels,
+  getCachedModels,
   fetchConversation,
   patchConversation,
   sendMessage,
+  saveLastSelection,
+  getLastSelection,
   type Message,
   type StreamEvent,
   type Provider,
-  type ModelInfo,
+  type CachedModel,
 } from '../api';
 
 interface Props {
@@ -21,7 +23,7 @@ export default function ChatView({ conversationId, providers, onConversationUpda
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
 
-  // Streaming — use refs for accumulation, single state for render ticks
+  // Streaming — ref-based accumulation + RAF rendering
   const [streamTick, setStreamTick] = useState(0);
   const streamingRef = useRef(false);
   const thinkingRef = useRef('');
@@ -34,9 +36,10 @@ export default function ChatView({ conversationId, providers, onConversationUpda
   // Model selector
   const [providerId, setProviderId] = useState('');
   const [modelId, setModelId] = useState('');
-  const [customModel, setCustomModel] = useState('');
-  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [models, setModels] = useState<CachedModel[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
+  const [showCustomInput, setShowCustomInput] = useState(false);
+  const [customModel, setCustomModel] = useState('');
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -44,22 +47,17 @@ export default function ChatView({ conversationId, providers, onConversationUpda
   const cidRef = useRef(conversationId);
   cidRef.current = conversationId;
 
-  // ── RAF-based render loop for streaming ──
-  // Instead of setState on every token, we accumulate in refs and
-  // use requestAnimationFrame to trigger renders at ~60fps
+  // RAF-based render for streaming
   const scheduleRender = useCallback(() => {
-    if (rafIdRef.current) return; // already scheduled
+    if (rafIdRef.current) return;
     rafIdRef.current = requestAnimationFrame(() => {
       rafIdRef.current = 0;
       setStreamTick((t) => t + 1);
     });
   }, []);
 
-  // Cleanup RAF on unmount
   useEffect(() => {
-    return () => {
-      if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
-    };
+    return () => { if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current); };
   }, []);
 
   // ── Load conversation details + messages ──
@@ -75,9 +73,12 @@ export default function ChatView({ conversationId, providers, onConversationUpda
         if (cancelled) return;
         setMessages(Array.isArray(msgs) ? msgs : []);
         if (conv) {
-          setProviderId(conv.provider_id || (providers[0]?.id ?? ''));
-          setModelId(conv.model || '');
-          setCustomModel(conv.model && conv.model !== 'default' ? conv.model : '');
+          // Use conversation's provider, fallback to localStorage, fallback to first provider
+          const last = getLastSelection();
+          const pid = conv.provider_id || last.providerId || (providers[0]?.id ?? '');
+          setProviderId(pid);
+          const mid = conv.model && conv.model !== 'default' ? conv.model : (last.modelId || '');
+          setModelId(mid);
         }
       } catch { /* ignore */ }
     })();
@@ -85,26 +86,30 @@ export default function ChatView({ conversationId, providers, onConversationUpda
     return () => { cancelled = true; };
   }, [conversationId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // ── Load models when provider changes ──
+  // ── Load cached models when provider changes ──
   useEffect(() => {
     if (!providerId) return;
     let cancelled = false;
     setLoadingModels(true);
+    setShowCustomInput(false);
 
-    fetchModels(providerId)
-      .then((list) => {
+    getCachedModels(providerId, true)
+      .then((list: CachedModel[]) => {
         if (cancelled) return;
         setModels(list);
-        if ((!modelId || modelId === 'default') && list.length > 0) {
-          const first = list[0].id;
+        // If no models cached, show custom input
+        if (list.length === 0) {
+          setShowCustomInput(true);
+        }
+        // Auto-select model if current one isn't in the list
+        if (list.length > 0 && (!modelId || modelId === 'default' || !list.some((m) => m.model_id === modelId))) {
+          const first = list[0].model_id;
           setModelId(first);
-          setCustomModel('');
-          if (conversationId) {
-            patchConversation(conversationId, { model: first, provider_id: providerId });
-          }
+          if (conversationId) patchConversation(conversationId, { model: first, provider_id: providerId });
+          saveLastSelection(providerId, first);
         }
       })
-      .catch(() => { if (!cancelled) setModels([]); })
+      .catch(() => { if (!cancelled) { setModels([]); setShowCustomInput(true); } })
       .finally(() => { if (!cancelled) setLoadingModels(false); });
 
     return () => { cancelled = true; };
@@ -117,27 +122,23 @@ export default function ChatView({ conversationId, providers, onConversationUpda
   }, []);
 
   useEffect(() => { scroll(); }, [messages, scroll]);
-
-  // Scroll on stream render ticks
-  useEffect(() => {
-    if (streamingRef.current) scroll();
-  }, [streamTick, scroll]);
+  useEffect(() => { if (streamingRef.current) scroll(); }, [streamTick, scroll]);
 
   // ── Send message ──
   const handleSend = useCallback(() => {
-    const model = customModel.trim() || modelId;
+    const model = showCustomInput ? customModel.trim() : modelId;
     if (!input.trim() || !conversationId || streamingRef.current || !model || model === 'default') return;
 
     const text = input.trim();
     setInput('');
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
 
-    // Save model if custom
-    if (customModel.trim()) {
+    // Save custom model if used
+    if (showCustomInput && customModel.trim()) {
       patchConversation(conversationId, { model: customModel.trim(), provider_id: providerId });
+      saveLastSelection(providerId, customModel.trim());
     }
 
-    // Optimistic user message
     const tempMsg: Message = {
       id: `temp-${Date.now()}`,
       conversation_id: conversationId,
@@ -151,37 +152,26 @@ export default function ChatView({ conversationId, providers, onConversationUpda
     };
     setMessages((prev) => [...prev, tempMsg]);
 
-    // Reset stream refs
     streamingRef.current = true;
     thinkingRef.current = '';
     contentRef.current = '';
     statsRef.current = null;
-    setStreamTick(0); // trigger initial render to show streaming state
+    setStreamTick(0);
 
     const savedId = conversationId;
 
     abortRef.current = sendMessage(
       savedId,
       text,
-      // onEvent — accumulate in refs, schedule RAF render
       (ev) => {
         switch (ev.type) {
-          case 'thinking':
-            thinkingRef.current += ev.content || '';
-            break;
-          case 'content':
-            contentRef.current += ev.content || '';
-            break;
-          case 'stats':
-            statsRef.current = ev;
-            break;
-          case 'error':
-            contentRef.current += `\n\n**Error:** ${ev.content}`;
-            break;
+          case 'thinking': thinkingRef.current += ev.content || ''; break;
+          case 'content': contentRef.current += ev.content || ''; break;
+          case 'stats': statsRef.current = ev; break;
+          case 'error': contentRef.current += `\n\n**Error:** ${ev.content}`; break;
         }
         scheduleRender();
       },
-      // onDone — reload messages from DB
       () => {
         fetchMessages(savedId)
           .then((msgs) => {
@@ -201,32 +191,39 @@ export default function ChatView({ conversationId, providers, onConversationUpda
           });
       },
     );
-  }, [input, conversationId, modelId, customModel, providerId, onConversationUpdated, scheduleRender]);
+  }, [input, conversationId, modelId, customModel, showCustomInput, providerId, onConversationUpdated, scheduleRender]);
 
   // ── Provider change ──
   const onProviderChange = useCallback((pid: string) => {
     setProviderId(pid);
     setModelId('');
-    setCustomModel('');
     setModels([]);
     if (conversationId) patchConversation(conversationId, { provider_id: pid });
+    saveLastSelection(pid, '');
   }, [conversationId]);
 
   // ── Model change ──
   const onModelChange = useCallback((mid: string) => {
+    if (mid === '__custom__') {
+      setShowCustomInput(true);
+      return;
+    }
+    setShowCustomInput(false);
     setModelId(mid);
     setCustomModel('');
     if (conversationId) patchConversation(conversationId, { model: mid });
-  }, [conversationId]);
+    saveLastSelection(providerId, mid);
+  }, [conversationId, providerId]);
 
-  // ── Custom model blur ──
-  const onCustomBlur = useCallback(() => {
+  // ── Custom model confirm ──
+  const confirmCustomModel = useCallback(() => {
     const m = customModel.trim();
     if (m && conversationId) {
       setModelId(m);
       patchConversation(conversationId, { model: m });
+      saveLastSelection(providerId, m);
     }
-  }, [customModel, conversationId]);
+  }, [customModel, conversationId, providerId]);
 
   // ── Textarea auto-resize ──
   const autoResize = () => {
@@ -234,24 +231,19 @@ export default function ChatView({ conversationId, providers, onConversationUpda
     if (el) { el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight, 200) + 'px'; }
   };
 
-  // ── Key handler ──
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
-    }
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); }
   };
 
-  // Read current streaming values from refs for rendering
+  // Read streaming from refs
   const isStreaming = streamingRef.current;
   const streamThinking = thinkingRef.current;
   const streamContent = contentRef.current;
   const streamStats = statsRef.current;
 
-  const effectiveModel = customModel.trim() || modelId;
+  const effectiveModel = showCustomInput ? customModel.trim() : modelId;
   const canSend = !!(input.trim() && !isStreaming && effectiveModel && effectiveModel !== 'default');
 
-  // Suppress unused variable warning — streamTick is read to force re-renders
   void streamTick;
 
   return (
@@ -273,26 +265,37 @@ export default function ChatView({ conversationId, providers, onConversationUpda
           <label className="text-[10px] uppercase tracking-wider text-[var(--color-dark-300)] font-medium ml-2">Model</label>
           {loadingModels ? (
             <span className="text-xs text-[var(--color-dark-300)]">Loading...</span>
-          ) : models.length > 0 ? (
+          ) : !showCustomInput ? (
             <select
               value={modelId}
               onChange={(e) => onModelChange(e.target.value)}
               className="px-2.5 py-1.5 bg-[var(--color-dark-700)] border border-[var(--color-border-subtle)] rounded-lg text-xs text-white focus:outline-none focus:border-[var(--color-accent-500)] min-w-[180px]"
             >
               {models.map((m) => (
-                <option key={m.id} value={m.id}>{m.name}</option>
+                <option key={m.model_id} value={m.model_id}>{m.model_id}</option>
               ))}
+              <option value="__custom__">✎ Custom model...</option>
             </select>
-          ) : null}
-          <input
-            type="text"
-            placeholder={models.length > 0 ? 'Or type model...' : 'Enter model name'}
-            value={customModel}
-            onChange={(e) => setCustomModel(e.target.value)}
-            onBlur={onCustomBlur}
-            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); onCustomBlur(); (e.target as HTMLInputElement).blur(); } }}
-            className="px-2.5 py-1.5 bg-[var(--color-dark-700)] border border-[var(--color-border-subtle)] rounded-lg text-xs text-white placeholder-[var(--color-dark-400)] focus:outline-none focus:border-[var(--color-accent-500)] w-[200px]"
-          />
+          ) : (
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                placeholder="Enter model name"
+                value={customModel}
+                onChange={(e) => setCustomModel(e.target.value)}
+                onBlur={confirmCustomModel}
+                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); confirmCustomModel(); (e.target as HTMLInputElement).blur(); } }}
+                className="px-2.5 py-1.5 bg-[var(--color-dark-700)] border border-[var(--color-border-subtle)] rounded-lg text-xs text-white placeholder-[var(--color-dark-400)] focus:outline-none focus:border-[var(--color-accent-500)] w-[200px]"
+                autoFocus
+              />
+              {models.length > 0 && (
+                <button type="button" onClick={() => setShowCustomInput(false)}
+                  className="text-xs text-[var(--color-dark-300)] hover:text-white transition-colors">
+                  ← Back
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -312,7 +315,6 @@ export default function ChatView({ conversationId, providers, onConversationUpda
             />
           ))}
 
-          {/* Streaming response */}
           {isStreaming && (
             <div className="flex gap-3">
               <BotIcon />
@@ -405,11 +407,8 @@ function MessageBubble({ message, expanded, onToggle }: {
       <div className="flex-1 min-w-0">
         {message.thinking_content && (
           <div className="mb-3">
-            <button
-              type="button"
-              onClick={onToggle}
-              className="flex items-center gap-1.5 text-xs font-medium text-[var(--color-accent-400)] hover:text-[var(--color-accent-300)] transition-colors mb-1"
-            >
+            <button type="button" onClick={onToggle}
+              className="flex items-center gap-1.5 text-xs font-medium text-[var(--color-accent-400)] hover:text-[var(--color-accent-300)] transition-colors mb-1">
               <svg width="12" height="12" fill="currentColor" viewBox="0 0 24 24" className={`transition-transform ${expanded ? 'rotate-90' : ''}`}>
                 <path d="M8 5v14l11-7z" />
               </svg>
